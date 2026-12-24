@@ -1,0 +1,45 @@
+# MCP VPS
+
+Servidor MCP local que administra VPS cadastradas por nome, usando OpenSSH com chave e hosts conhecidos. A comunicação MCP usa stdio. A VPS precisa de Python 3 e conexão SSH funcional.
+
+## Preparar
+
+```bash
+cd /caminho/para/mcp-vps
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+cp config.example.toml servers.toml
+```
+
+Edite `servers.toml` para cadastrar servidores, porta SSH, usuário, caminho da chave e as opções permitidas. Os endereços, nomes e caminhos no exemplo são fictícios. O exemplo usa `dnf` para AlmaLinux. Para Ubuntu ou Debian, use `package_manager = "apt"` e informe os nomes de pacotes disponíveis nessa distribuição. A instalação requer root ou `sudo` sem interação.
+
+Valide a chave do servidor e a conexão SSH antes de usar o MCP.
+
+```bash
+ssh -p 2222 -i ~/.ssh/chave_exemplo usuario@192.0.2.10
+```
+
+Se a chave tiver frase secreta, carregue-a no `ssh-agent` antes de iniciar o cliente MCP. O processo usa `BatchMode`.
+
+## Conectar ao Codex
+
+```bash
+codex mcp add vps --env VPS_MCP_CONFIG="$(pwd)/servers.toml" -- "$(pwd)/.venv/bin/python" -m mcp_vps
+```
+
+Execute esse comando dentro da pasta do projeto. Reinicie a sessão do cliente para carregar o servidor.
+
+## Ferramentas
+
+- `listar_servidores` e `estado_servidor` mostram servidores e recursos.
+- `estado_rede` lista portas, endereços e rotas existentes.
+- `ler_arquivo` e `gravar_arquivo` trabalham sob as raízes de `file_roots`. Ao alterar um arquivo, passe o SHA-256 retornado pela leitura anterior. Um backup é criado no mesmo diretório antes da substituição.
+- `instalar_pacotes` aceita os pacotes listados em `packages`.
+- `servico` atua nos nomes em `services`, com ações explícitas.
+- `compose` consulta ou executa `up -d` em diretórios cadastrados em `projects`. A publicação de portas e os endereços de escuta vêm do arquivo Compose administrado pelo usuário.
+- `verificar_conexao` verifica uma porta TCP de uma VPS cadastrada para outra. Configure `private_host` para selecionar o endereço privado.
+- `abrir_tunel` abre uma porta local em 127.0.0.1 através do gateway para outro servidor cadastrado. `fechar_tunel` encerra esse encaminhamento temporário; ele também fecha quando o servidor MCP termina. O túnel atende ao computador local e não estabelece uma VPN permanente entre as VPS.
+
+Para interligar VPS de forma persistente, cadastre ambas e configure uma rede privada do provedor ou WireGuard. Para WireGuard, instale `wireguard-tools`, configure endereços, rotas e pares nos arquivos apropriados e cadastre o serviço `wg-quick@wg0`. Gere e mantenha chaves privadas exclusivamente nas VPS conforme a documentação do WireGuard. As regras de rede precisam permitir a porta necessária para cada par. O MCP pode gravar configuração nos diretórios autorizados, controlar o serviço e verificar conexões TCP entre endereços cadastrados.
+
+A identidade e as permissões SSH definem o alcance das operações.

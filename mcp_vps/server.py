@@ -1,0 +1,348 @@
+"""Ferramentas MCP de administração por OpenSSH para servidores cadastrados."""
+
+from __future__ import annotations
+
+import atexit
+import ipaddress
+import json
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("mcp-vps")
+CONFIG_PATH = Path(os.environ.get("VPS_MCP_CONFIG", Path(__file__).resolve().parent.parent / "config.toml")).expanduser()
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@+-]*$")
+OUTPUT_LIMIT = 128_000
+TUNNELS: dict[int, tuple[subprocess.Popen, object]] = {}
+
+# This fixed program executes on the selected VPS. It receives only JSON data.
+REMOTE = r'''
+import hashlib, json, os, pathlib, shutil, socket, subprocess, sys, tempfile
+p = json.load(sys.stdin)
+def result(data):
+    print(json.dumps(data, ensure_ascii=False))
+def run(args, timeout=120):
+    r = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
+    return {"exit_code":r.returncode, "stdout":r.stdout[-128000:], "stderr":r.stderr[-128000:]}
+def path_in_roots(path, roots):
+    if not isinstance(path, str) or not path.startswith("/") or ".." in pathlib.PurePosixPath(path).parts:
+        raise ValueError("O caminho precisa ser absoluto e não pode conter '..'.")
+    candidate = os.path.realpath(path)
+    for root in roots:
+        root = os.path.realpath(root)
+        if os.path.commonpath([candidate, root]) == root:
+            return candidate
+    raise ValueError("Caminho fora das raízes configuradas.")
+def digest(data): return hashlib.sha256(data).hexdigest()
+try:
+    op = p["op"]
+    if op == "status":
+        result({"hostname":socket.gethostname(), "kernel":run(["uname","-srmo"]),
+                "disk":run(["df","-h","/"]), "memory":run(["free","-h"]),
+                "uptime":run(["uptime","-p"])})
+    elif op == "network":
+        result({"listening":run(["ss","-lntup"]), "addresses":run(["ip","-br","address"]),
+                "routes":run(["ip","route","show"])})
+    elif op == "read":
+        path=path_in_roots(p["path"],p["roots"])
+        with open(path,"rb") as f: data=f.read(1048577)
+        if len(data)>1048576: raise ValueError("Arquivo excede 1 MiB.")
+        result({"path":path,"content":data.decode("utf-8"),"sha256":digest(data)})
+    elif op == "write":
+        path=path_in_roots(p["path"],p["roots"])
+        parent=os.path.dirname(path)
+        if not os.path.isdir(parent): raise ValueError("Diretório de destino inexistente.")
+        exists=os.path.exists(path)
+        if exists and not os.path.isfile(path): raise ValueError("Destino não é arquivo regular.")
+        old=None
+        if exists:
+            with open(path,"rb") as f: old=f.read(1048577)
+            if len(old)>1048576: raise ValueError("Arquivo excede 1 MiB.")
+            if not p.get("expected_sha256") or digest(old)!=p["expected_sha256"]:
+                raise ValueError("Arquivo existente exige SHA-256 correspondente ao conteúdo atual.")
+        elif p.get("expected_sha256"):
+            raise ValueError("Arquivo não existe, mas uma versão anterior foi informada.")
+        data=p["content"].encode("utf-8")
+        if len(data)>1048576: raise ValueError("Conteúdo excede 1 MiB.")
+        fd,tmp=tempfile.mkstemp(prefix=".mcp-vps-",dir=parent)
+        backup=None
+        try:
+            with os.fdopen(fd,"wb") as f:
+                f.write(data); f.flush(); os.fsync(f.fileno())
+            if exists:
+                st=os.stat(path); os.chmod(tmp,st.st_mode & 0o777); os.chown(tmp,st.st_uid,st.st_gid)
+                backup=path+".mcp-vps."+digest(old)[:12]+".bak"
+                if not os.path.exists(backup):
+                    shutil.copy2(path,backup)
+            else:
+                os.chmod(tmp,0o600)
+            os.replace(tmp,path)
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+        result({"path":path,"sha256":digest(data),"backup":backup})
+    elif op == "packages":
+        if p["manager"]=="apt":
+            args=["apt-get","install","-y","--no-install-recommends"]+p["packages"]
+        else:
+            args=["dnf","install","-y"]+p["packages"]
+        if os.geteuid()!=0: args=["sudo","-n"]+args
+        result(run(args,900))
+    elif op == "service":
+        args=["systemctl",p["action"],"--",p["service"]]
+        if p["action"]!="status" and os.geteuid()!=0: args=["sudo","-n"]+args
+        result(run(args,180))
+    elif op == "compose":
+        project=path_in_roots(p["path"],[p["path"]])
+        if not os.path.isdir(project): raise ValueError("Diretório do projeto inexistente.")
+        args=["docker","compose","--project-directory",project]
+        args+=["ps","--format","json"] if p["action"]=="status" else ["up","-d"]
+        if os.geteuid()!=0 and p.get("sudo"): args=["sudo","-n"]+args
+        result(run(args,900))
+    elif op == "peer":
+        try:
+            with socket.create_connection((p["address"],p["port"]),timeout=5):
+                result({"reachable":True,"address":p["address"],"port":p["port"]})
+        except OSError as e:
+            result({"reachable":False,"address":p["address"],"port":p["port"],"error":str(e)})
+    else:
+        raise ValueError("Operação desconhecida.")
+except Exception as e:
+    result({"error":str(e)})
+    sys.exit(1)
+'''
+
+
+def _servers() -> dict:
+    with CONFIG_PATH.open("rb") as stream:
+        config = tomllib.load(stream)
+    servers = config.get("servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("Tabela [servers] inválida.")
+    return servers
+
+
+def _server(alias: str) -> dict:
+    servers = _servers()
+    if alias not in servers or not NAME.fullmatch(alias):
+        raise ValueError("Servidor não cadastrado.")
+    server = servers[alias]
+    host = server.get("host", "")
+    user = server.get("user", "")
+    port = server.get("port", 22)
+    if not isinstance(host, str) or not host or host.startswith("-") or any(c.isspace() for c in host):
+        raise ValueError("Host inválido.")
+    if not isinstance(user, str) or not NAME.fullmatch(user):
+        raise ValueError("Usuário SSH inválido.")
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("Porta SSH inválida.")
+    return server
+
+
+def _ssh_base(alias: str) -> tuple[dict, list[str]]:
+    server = _server(alias)
+    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=10", "-p", str(server.get("port", 22))]
+    key = server.get("identity_file")
+    if key:
+        command += ["-o", "IdentitiesOnly=yes", "-i", str(Path(key).expanduser())]
+    return server, command
+
+
+def _invoke(alias: str, payload: dict, timeout: int = 930) -> dict:
+    server, command = _ssh_base(alias)
+    command += ["--", f'{server["user"]}@{server["host"]}', "python3 -c " + shlex.quote(REMOTE)]
+    process = subprocess.run(command, input=json.dumps(payload), capture_output=True, text=True, timeout=timeout)
+    if process.returncode != 0:
+        try:
+            detail = json.loads(process.stdout)
+        except json.JSONDecodeError:
+            detail = {"error": process.stderr[-OUTPUT_LIMIT:] or "Falha na conexão SSH."}
+        return {"ok": False, **detail}
+    try:
+        response = json.loads(process.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "A resposta remota não é JSON.", "stderr": process.stderr[-OUTPUT_LIMIT:]}
+    return {"ok": response.get("exit_code", 0) == 0, **response}
+
+
+def _choices(server: dict, key: str) -> list[str]:
+    values = server.get(key, [])
+    if not isinstance(values, list) or any(not isinstance(v, str) or not NAME.fullmatch(v) for v in values):
+        raise ValueError(f"Lista {key} inválida no arquivo de configuração.")
+    return values
+
+
+@mcp.tool()
+def listar_servidores() -> list[dict]:
+    """Lista aliases e endereços das VPS cadastradas."""
+    return [{"alias": alias, "host": _server(alias)["host"], "user": _server(alias)["user"],
+             "port": _server(alias).get("port", 22)} for alias in _servers()]
+
+
+@mcp.tool()
+def estado_servidor(servidor: str) -> dict:
+    """Consulta kernel, uso de disco, memória e tempo ligado."""
+    return _invoke(servidor, {"op": "status"}, 60)
+
+
+@mcp.tool()
+def estado_rede(servidor: str) -> dict:
+    """Lista portas TCP/UDP, endereços e rotas existentes na VPS."""
+    return _invoke(servidor, {"op": "network"}, 60)
+
+
+@mcp.tool()
+def ler_arquivo(servidor: str, caminho: str) -> dict:
+    """Lê arquivo UTF-8 remoto dentro das raízes e retorna SHA-256."""
+    return _invoke(servidor, {"op": "read", "path": caminho, "roots": _server(servidor).get("file_roots", [])}, 60)
+
+
+@mcp.tool()
+def gravar_arquivo(servidor: str, caminho: str, conteudo: str, sha256_atual: str = "") -> dict:
+    """Grava arquivo UTF-8 atomicamente. Ao substituir, informe o SHA-256 retornado pela leitura."""
+    return _invoke(servidor, {"op": "write", "path": caminho, "content": conteudo,
+                             "expected_sha256": sha256_atual, "roots": _server(servidor).get("file_roots", [])}, 60)
+
+
+@mcp.tool()
+def instalar_pacotes(servidor: str, pacotes: list[str]) -> dict:
+    """Instala pacotes cadastrados para o servidor usando apt ou dnf."""
+    server = _server(servidor)
+    allowed = _choices(server, "packages")
+    if not pacotes or any(p not in allowed for p in pacotes):
+        raise ValueError("Todos os pacotes precisam constar na lista packages do servidor.")
+    manager = server.get("package_manager")
+    if manager not in ("apt", "dnf"):
+        raise ValueError("package_manager deve ser apt ou dnf.")
+    return _invoke(servidor, {"op": "packages", "manager": manager, "packages": pacotes})
+
+
+@mcp.tool()
+def servico(servidor: str, nome: str, acao: str = "status") -> dict:
+    """Consulta ou controla um serviço cadastrado. Ações: status, start, stop, restart, enable, disable."""
+    server = _server(servidor)
+    if nome not in _choices(server, "services"):
+        raise ValueError("Serviço fora da lista services.")
+    if acao not in ("status", "start", "stop", "restart", "enable", "disable"):
+        raise ValueError("Ação de serviço inválida.")
+    return _invoke(servidor, {"op": "service", "service": nome, "action": acao}, 200)
+
+
+@mcp.tool()
+def compose(servidor: str, projeto: str, acao: str = "status") -> dict:
+    """Consulta ou sobe um projeto Docker Compose cadastrado; ação status ou up."""
+    server = _server(servidor)
+    projects = server.get("projects", {})
+    if not isinstance(projects, dict) or projeto not in projects or not NAME.fullmatch(projeto):
+        raise ValueError("Projeto não cadastrado.")
+    if acao not in ("status", "up"):
+        raise ValueError("Ação deve ser status ou up.")
+    path = projects[projeto]
+    if not isinstance(path, str) or not path.startswith("/") or ".." in Path(path).parts:
+        raise ValueError("Caminho do projeto inválido.")
+    return _invoke(servidor, {"op": "compose", "path": path, "action": acao,
+                             "sudo": bool(server.get("docker_sudo", False))})
+
+
+@mcp.tool()
+def verificar_conexao(servidor: str, destino: str, porta: int, rede_privada: bool = False) -> dict:
+    """Verifica conectividade TCP entre VPS cadastradas, usando o IP privado configurado quando solicitado."""
+    _server(servidor)
+    peer = _server(destino)
+    if not 1 <= porta <= 65535:
+        raise ValueError("Porta inválida.")
+    address = peer.get("private_host") if rede_privada else peer["host"]
+    if not isinstance(address, str) or not address or any(c.isspace() for c in address):
+        raise ValueError("Endereço solicitado não configurado para o destino.")
+    return _invoke(servidor, {"op": "peer", "address": address, "port": porta}, 30)
+
+
+def _close_tunnel(porta: int) -> bool:
+    tunnel = TUNNELS.pop(porta, None)
+    if tunnel is None:
+        return False
+    process, errors = tunnel
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+    errors.close()
+    return True
+
+
+def _cleanup_tunnels() -> None:
+    for porta in list(TUNNELS):
+        _close_tunnel(porta)
+
+
+atexit.register(_cleanup_tunnels)
+
+
+@mcp.tool()
+def abrir_tunel(gateway: str, destino: str, porta_destino: int, porta_local: int,
+                 rede_privada: bool = False) -> dict:
+    """Abre túnel TCP temporário apenas em 127.0.0.1 através de uma VPS cadastrada."""
+    gateway_server, command = _ssh_base(gateway)
+    peer = _server(destino)
+    if not 1024 <= porta_local <= 65535 or not 1 <= porta_destino <= 65535:
+        raise ValueError("Porta local deve estar entre 1024 e 65535; porta de destino entre 1 e 65535.")
+    if porta_local in TUNNELS:
+        if TUNNELS[porta_local][0].poll() is None:
+            raise ValueError("Já existe túnel nesta porta local.")
+        _close_tunnel(porta_local)
+    address = peer.get("private_host") if rede_privada else peer["host"]
+    if not isinstance(address, str) or not address:
+        raise ValueError("Endereço de destino não configurado.")
+    try:
+        parsed = ipaddress.ip_address(address)
+        endpoint = f"[{address}]" if parsed.version == 6 else address
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", address):
+            raise ValueError("Endereço de destino inválido.")
+        endpoint = address
+    errors = tempfile.TemporaryFile(mode="w+t")
+    command += ["-N", "-o", "ExitOnForwardFailure=yes", "-L",
+                f"127.0.0.1:{porta_local}:{endpoint}:{porta_destino}", "--",
+                f'{gateway_server["user"]}@{gateway_server["host"]}']
+    process = None
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+        time.sleep(1)
+        if process.poll() is not None:
+            errors.seek(0)
+            detail = errors.read()[-4000:]
+            errors.close()
+            return {"ok": False, "error": detail or "SSH encerrou antes de abrir o túnel."}
+        TUNNELS[porta_local] = (process, errors)
+    except BaseException:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        errors.close()
+        raise
+    return {"ok": True, "endereco_local": "127.0.0.1", "porta_local": porta_local,
+            "gateway": gateway, "destino": destino, "porta_destino": porta_destino}
+
+
+@mcp.tool()
+def fechar_tunel(porta_local: int) -> dict:
+    """Encerra um túnel temporário criado por este processo MCP."""
+    return {"ok": _close_tunnel(porta_local), "porta_local": porta_local}
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

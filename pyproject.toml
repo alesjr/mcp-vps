@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-vps"
+version = "0.1.0"
+description = "Administração de VPS por MCP e OpenSSH"
+requires-python = ">=3.11"
+dependencies = ["mcp>=1.9,<2"]
+
+[project.scripts]
+mcp-vps = "mcp_vps.server:main"

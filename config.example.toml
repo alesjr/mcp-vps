@@ -1,0 +1,36 @@
+# Exemplo fictício: copie para servers.toml e substitua os valores pelos seus.
+# Caminhos, contas, nomes, pacotes e serviços abaixo são apenas ilustrativos.
+[servers.exemplo]
+host = "192.0.2.10"
+port = 2222
+user = "usuario"
+identity_file = "/caminho/ficticio/para/chave-ssh"
+# Caminhos remotos onde ferramentas de arquivo podem operar.
+file_roots = ["/caminho/ficticio/permitido"]
+# Somente estes pacotes e serviços são acessíveis pelas respectivas ferramentas.
+packages = ["pacote-exemplo"]
+services = ["servico-exemplo"]
+# Escolha um gerenciador aceito pelo sistema: "dnf" ou "apt".
+package_manager = "dnf"
+# Nome lógico => diretório remoto com compose.yaml ou docker-compose.yml.
+[servers.exemplo.projects]
+aplicacao = "/caminho/ficticio/projeto-compose"
+
+# Repositórios Git permitidos: URL exata e destino remoto fixo.
+[servers.exemplo.git_repositories.aplicacao]
+path = "/caminho/ficticio/repositorio"
+url = "git@example.com:usuario/repositorio.git"
+
+# Adicione outra VPS conforme necessário. Uma conexão entre elas requer
+# endereços alcançáveis e regras de rede apropriadas aos serviços pretendidos.
+# [servers.vps2]
+# host = "192.0.2.20"
+# port = 2223
+# user = "usuario_exemplo"
+# identity_file = "/caminho/ficticio/para/outra-chave-ssh"
+# file_roots = ["/caminho/ficticio/outro-diretorio"]
+# packages = ["outro-pacote-exemplo"]
+# services = ["outro-servico-exemplo"]
+# package_manager = "apt"
+# [servers.vps2.projects]
+# sistema = "/caminho/ficticio/outro-projeto"
