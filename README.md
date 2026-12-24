@@ -37,6 +37,7 @@ Execute esse comando dentro da pasta do projeto. Reinicie a sessão do cliente p
 - `instalar_pacotes` aceita os pacotes listados em `packages`.
 - `servico` atua nos nomes em `services`, com ações explícitas.
 - `compose` consulta ou executa `up -d` em diretórios cadastrados em `projects`. A publicação de portas e os endereços de escuta vêm do arquivo Compose administrado pelo usuário.
+- `git` usa repositórios cadastrados em `git_repositories`, cada um com `path` absoluto e `url` exata. Ações: `clone` (destino inexistente e branch obrigatória), `status`, `buscar` e `publicar` (branch obrigatória). A publicação busca a origem e troca/atualiza a branch somente por fast-forward, recusando alterações locais e histórico divergente. Arquivos ignorados não são sobrescritos. Ela não cria commits nem executa Docker. O SSH da VPS precisa ter acesso ao repositório.
 - `verificar_conexao` verifica uma porta TCP de uma VPS cadastrada para outra. Configure `private_host` para selecionar o endereço privado.
 - `abrir_tunel` abre uma porta local em 127.0.0.1 através do gateway para outro servidor cadastrado. `fechar_tunel` encerra esse encaminhamento temporário; ele também fecha quando o servidor MCP termina. O túnel atende ao computador local e não estabelece uma VPN permanente entre as VPS.
 

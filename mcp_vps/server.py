@@ -105,6 +105,50 @@ try:
         args+=["ps","--format","json"] if p["action"]=="status" else ["up","-d"]
         if os.geteuid()!=0 and p.get("sudo"): args=["sudo","-n"]+args
         result(run(args,900))
+    elif op == "git":
+        path = p["path"]
+        if not isinstance(path, str) or not path.startswith("/") or ".." in pathlib.PurePosixPath(path).parts:
+            raise ValueError("Caminho do repositório inválido.")
+        action, url, branch = p["action"], p["url"], p.get("branch", "")
+        if action not in ("clone", "status", "buscar", "publicar"):
+            raise ValueError("Ação Git inválida.")
+        if action in ("clone", "publicar"):
+            if not branch or branch.startswith("-") or subprocess.run(
+                ["git", "check-ref-format", "--branch", branch], capture_output=True
+            ).returncode:
+                raise ValueError("Branch inválida.")
+        os.environ["GIT_TERMINAL_PROMPT"] = "0"
+        if action == "clone":
+            if os.path.lexists(path): raise ValueError("Destino já existe; clone recusado.")
+            result(run(["git", "clone", "--branch", branch, "--", url, path], 900))
+        else:
+            base = ["git", "-C", path]
+            origin = run(base + ["remote", "get-url", "origin"])
+            if origin["exit_code"] or origin["stdout"].strip() != url:
+                raise ValueError("A origem do repositório não corresponde à configuração.")
+            if action == "status":
+                result(run(base + ["status", "--short", "--branch"]))
+            elif action == "buscar":
+                result(run(base + ["fetch", "--", "origin"], 900))
+            else:
+                state = run(base + ["status", "--porcelain", "--untracked-files=all"])
+                if state["exit_code"]: result(state); sys.exit(0)
+                if state["stdout"]: raise ValueError("Repositório contém alterações locais; publicação recusada.")
+                fetched = run(base + ["fetch", "--", "origin"], 900)
+                if fetched["exit_code"]: result(fetched); sys.exit(0)
+                remote_ref = "refs/remotes/origin/" + branch
+                if run(base + ["show-ref", "--verify", "--quiet", remote_ref])["exit_code"]:
+                    raise ValueError("Branch remota não encontrada.")
+                local_ref = "refs/heads/" + branch
+                exists = run(base + ["show-ref", "--verify", "--quiet", local_ref])["exit_code"] == 0
+                if exists:
+                    compatible = run(base + ["merge-base", "--is-ancestor", local_ref, remote_ref])
+                    if compatible["exit_code"]: raise ValueError("Branch local divergiu da remota; publicação recusada.")
+                    switched = run(base + ["switch", "--no-overwrite-ignore", "--", branch])
+                else:
+                    switched = run(base + ["switch", "--no-overwrite-ignore", "--track", "-c", branch, "--", "origin/" + branch])
+                if switched["exit_code"]: result(switched); sys.exit(0)
+                result(run(base + ["merge", "--ff-only", "--no-overwrite-ignore", remote_ref], 900))
     elif op == "peer":
         try:
             with socket.create_connection((p["address"],p["port"]),timeout=5):
@@ -249,6 +293,21 @@ def compose(servidor: str, projeto: str, acao: str = "status") -> dict:
         raise ValueError("Caminho do projeto inválido.")
     return _invoke(servidor, {"op": "compose", "path": path, "action": acao,
                              "sudo": bool(server.get("docker_sudo", False))})
+
+
+@mcp.tool()
+def git(servidor: str, repositorio: str, acao: str = "status", branch: str = "") -> dict:
+    """Clona, consulta, busca ou publica branch de repositório Git previamente cadastrado."""
+    repositories = _server(servidor).get("git_repositories", {})
+    if not isinstance(repositories, dict) or not NAME.fullmatch(repositorio) or repositorio not in repositories:
+        raise ValueError("Repositório Git não cadastrado.")
+    entry = repositories[repositorio]
+    if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not isinstance(entry.get("url"), str):
+        raise ValueError("Configuração Git inválida.")
+    if acao not in ("clone", "status", "buscar", "publicar"):
+        raise ValueError("Ação Git inválida.")
+    return _invoke(servidor, {"op": "git", "action": acao, "path": entry["path"],
+                             "url": entry["url"], "branch": branch})
 
 
 @mcp.tool()
