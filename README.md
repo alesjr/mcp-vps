@@ -31,6 +31,8 @@ Execute esse comando dentro da pasta do projeto. Reinicie a sessão do cliente p
 
 ## Ferramentas
 
+- `cadastrar_servidor` salva nome, endereço, usuário, porta e caminho local da chave SSH para uso nas próximas sessões. Não substitui servidores existentes nem armazena a chave privada. Os cadastros ficam em um arquivo `.servers.json` ao lado do arquivo de configuração, ignorado pelo Git. A chave do host SSH deve ser validada separadamente antes da primeira conexão. O cadastro inicial não habilita pacotes, serviços ou projetos; essas permissões continuam sendo configuradas no TOML.
+- `preparar_chave_ssh` cria uma chave Ed25519 local sem frase secreta e instala a parte pública na VPS usando a senha de uma variável em arquivo local no diretório da configuração. Requer `ssh-copy-id` e identidade do host previamente validada no `known_hosts`; uma chave de host alterada é recusada. A chave privada fica em `.mcp-vps-keys/`, com diretório protegido, e o caminho é salvo somente após autenticação bem-sucedida. Proteja o computador e o arquivo de credenciais.
 - `listar_servidores` e `estado_servidor` mostram servidores e recursos.
 - `estado_rede` lista portas, endereços e rotas existentes.
 - `ler_arquivo` e `gravar_arquivo` trabalham sob as raízes de `file_roots`. Ao alterar um arquivo, passe o SHA-256 retornado pela leitura anterior. Um backup é criado no mesmo diretório antes da substituição.

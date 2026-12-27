@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import fcntl
 import ipaddress
 import json
 import os
@@ -169,6 +170,13 @@ def _servers() -> dict:
     servers = config.get("servers", {})
     if not isinstance(servers, dict):
         raise ValueError("Tabela [servers] inválida.")
+    registry = CONFIG_PATH.with_name(CONFIG_PATH.name + ".servers.json")
+    if registry.exists():
+        with registry.open(encoding="utf-8") as stream:
+            extra = json.load(stream)
+        if not isinstance(extra, dict) or servers.keys() & extra.keys():
+            raise ValueError("Cadastro adicional inválido ou com nomes duplicados.")
+        servers.update(extra)
     return servers
 
 
@@ -193,7 +201,9 @@ def _ssh_base(alias: str) -> tuple[dict, list[str]]:
     server = _server(alias)
     command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                "-o", "ConnectTimeout=10", "-p", str(server.get("port", 22))]
-    key = server.get("identity_file")
+    key_registry = CONFIG_PATH.with_name(CONFIG_PATH.name + ".keys.json")
+    keys = json.loads(key_registry.read_text(encoding="utf-8")) if key_registry.exists() else {}
+    key = keys.get(alias) or server.get("identity_file")
     if key:
         command += ["-o", "IdentitiesOnly=yes", "-i", str(Path(key).expanduser())]
     return server, command
@@ -228,6 +238,126 @@ def listar_servidores() -> list[dict]:
     """Lista aliases e endereços das VPS cadastradas."""
     return [{"alias": alias, "host": _server(alias)["host"], "user": _server(alias)["user"],
              "port": _server(alias).get("port", 22)} for alias in _servers()]
+
+
+@mcp.tool()
+def cadastrar_servidor(nome: str, host: str, usuario: str, porta: int = 22,
+                       chave_ssh: str = "") -> dict:
+    """Cadastra uma VPS sem sobrescrever cadastros; a chave privada permanece no computador local."""
+    if not isinstance(nome, str) or not NAME.fullmatch(nome):
+        raise ValueError("Nome de servidor inválido.")
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]*", host):
+        raise ValueError("Host inválido.")
+    if not isinstance(usuario, str) or not NAME.fullmatch(usuario):
+        raise ValueError("Usuário SSH inválido.")
+    if type(porta) is not int or not 1 <= porta <= 65535:
+        raise ValueError("Porta SSH inválida.")
+    if not isinstance(chave_ssh, str) or any(ord(c) < 32 for c in chave_ssh):
+        raise ValueError("Caminho da chave SSH inválido.")
+    registry = CONFIG_PATH.with_name(CONFIG_PATH.name + ".servers.json")
+    lock = registry.with_name(registry.name + ".lock")
+    with lock.open("a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        if nome in _servers():
+            raise ValueError("Servidor já cadastrado; substituição recusada.")
+        extra = json.loads(registry.read_text(encoding="utf-8")) if registry.exists() else {}
+        entry = {"host": host, "user": usuario, "port": porta}
+        if chave_ssh:
+            entry["identity_file"] = chave_ssh
+        extra[nome] = entry
+        fd, tmp = tempfile.mkstemp(prefix=".mcp-vps-servers-", dir=registry.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(extra, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, registry)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    return {"ok": True, "servidor": nome, "aviso": "Valide a chave do servidor SSH antes de conectar."}
+
+
+def _ssh_host_is_known(host: str, port: int) -> bool:
+    lookup = host if port == 22 else f"[{host}]:{port}"
+    return subprocess.run(["ssh-keygen", "-F", lookup], capture_output=True).returncode == 0
+
+
+@mcp.tool()
+def preparar_chave_ssh(servidor: str, arquivo_env: str, variavel_senha: str) -> dict:
+    """Cria chave local e instala a pública via senha de arquivo local; exige host SSH previamente validado."""
+    server = _server(servidor)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", arquivo_env) or arquivo_env in (".", ".."):
+        raise ValueError("Informe apenas o nome do arquivo de credenciais no diretório de configuração.")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variavel_senha):
+        raise ValueError("Nome de variável inválido.")
+    env_path = CONFIG_PATH.parent / arquivo_env
+    if env_path.is_symlink() or not env_path.is_file():
+        raise ValueError("Arquivo de credenciais não encontrado ou é link simbólico.")
+    password = None
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        if '=' not in line or line.lstrip().startswith('#'):
+            continue
+        name, value = line.split('=', 1)
+        if name.strip() == variavel_senha:
+            parsed = shlex.split(value, comments=True)
+            password = parsed[0] if len(parsed) == 1 else None
+    if not password or '\n' in password or '\r' in password:
+        raise ValueError("Senha ausente ou inválida no arquivo local.")
+    host, port = server['host'], server.get('port', 22)
+    if not _ssh_host_is_known(host, port):
+        return {"ok": False, "error": "Identidade SSH não cadastrada; confirme a chave do host antes de continuar."}
+    key_dir = CONFIG_PATH.parent / '.mcp-vps-keys'
+    if key_dir.is_symlink():
+        raise ValueError("Diretório de chaves não pode ser link simbólico.")
+    key_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(key_dir, 0o700)
+    key = key_dir / servidor
+    if key.is_symlink() or Path(str(key) + '.pub').is_symlink():
+        raise ValueError("Arquivos de chave não podem ser links simbólicos.")
+    if not key.exists():
+        created = subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], capture_output=True, text=True, timeout=30)
+        if created.returncode:
+            return {"ok": False, "error": "Não foi possível criar a chave SSH."}
+    public = Path(str(key) + '.pub')
+    if not public.is_file():
+        raise ValueError("Chave pública ausente; chave privada existente preservada.")
+    with tempfile.TemporaryDirectory(prefix='mcp-vps-askpass-') as temp:
+        secret = Path(temp) / 'secret'
+        secret.write_text(password, encoding='utf-8')
+        secret.chmod(0o600)
+        helper = Path(temp) / 'askpass'
+        helper.write_text('#!/bin/sh\ncat -- "$MCP_VPS_SECRET_FILE"\n', encoding='utf-8')
+        helper.chmod(0o700)
+        env = os.environ.copy()
+        env.update({'SSH_ASKPASS': str(helper), 'SSH_ASKPASS_REQUIRE': 'force',
+                    'DISPLAY': 'mcp-vps', 'MCP_VPS_SECRET_FILE': str(secret)})
+        args = ['ssh-copy-id', '-i', str(public), '-p', str(port), '-o', 'StrictHostKeyChecking=yes',
+                '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1',
+                '--', f"{server['user']}@{host}"]
+        copied = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=90, start_new_session=True)
+    if copied.returncode:
+        return {"ok": False, "error": (copied.stderr or 'Falha ao instalar chave.').replace(password, '[oculto]')[-4000:]}
+    args = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'ConnectTimeout=10', '-i', str(key), '-p', str(port), '--', f"{server['user']}@{host}", 'true']
+    verified = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    if verified.returncode:
+        return {"ok": False, "error": "Chave enviada, mas autenticação não foi validada: " + verified.stderr[-2000:]}
+    registry = CONFIG_PATH.with_name(CONFIG_PATH.name + '.keys.json')
+    with registry.with_name(registry.name + '.lock').open('a') as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        keys = json.loads(registry.read_text(encoding='utf-8')) if registry.exists() else {}
+        keys[servidor] = str(key.resolve())
+        fd, tmp = tempfile.mkstemp(prefix='.mcp-vps-keys-', dir=registry.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(keys, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, registry)
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+    return {"ok": True, "servidor": servidor, "chave_publica": str(public)}
 
 
 @mcp.tool()

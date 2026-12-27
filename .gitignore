@@ -3,6 +3,13 @@ __pycache__/
 *.pyc
 config.toml
 servers.toml
+*.servers.json
+*.servers.json.lock
+*.keys.json
+*.keys.json.lock
+.mcp-vps-keys/
+.model-router/
 
 .env
+.env.vps
 *.egg-info/
