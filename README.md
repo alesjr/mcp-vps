@@ -46,3 +46,13 @@ Execute esse comando dentro da pasta do projeto. Reinicie a sessão do cliente p
 Para interligar VPS de forma persistente, cadastre ambas e configure uma rede privada do provedor ou WireGuard. Para WireGuard, instale `wireguard-tools`, configure endereços, rotas e pares nos arquivos apropriados e cadastre o serviço `wg-quick@wg0`. Gere e mantenha chaves privadas exclusivamente nas VPS conforme a documentação do WireGuard. As regras de rede precisam permitir a porta necessária para cada par. O MCP pode gravar configuração nos diretórios autorizados, controlar o serviço e verificar conexões TCP entre endereços cadastrados.
 
 A identidade e as permissões SSH definem o alcance das operações.
+
+## Caddy e HTTPS
+
+A ferramenta `caddy` gerencia um contêiner por VPS cadastrada. Requer Linux, Python 3, Docker instalado e permissão do usuário SSH para executar Docker. A instalação usa rede do host e a imagem `caddy:2`. Os diretórios e volumes `mcp-vps-caddy-data` e `mcp-vps-caddy-config` preservam configuração e certificados. O diretório `/opt/mcp-vps-caddy` precisa ser gravável pelo usuário SSH. A instalação interrompe caso encontre o diretório ou contêiner já existentes.
+
+- `instalar` prepara o contêiner na VPS selecionada.
+- `adicionar` recebe `dominio` e `destino` no formato `host:porta`. Exemplo: `app.exemplo.com` e `127.0.0.1:3000`. Com rede do host, o destino deve ser acessível a partir da própria VPS. O nome de um contêiner em rede Docker isolada não é resolvido automaticamente.
+- `listar`, `remover`, `validar` e `verificar` consultam ou alteram a configuração. `verificar` estabelece uma conexão TLS local e valida o certificado público para o domínio.
+
+Aponte os registros DNS do domínio para a VPS e permita acesso externo às portas TCP 80 e 443. O Caddy solicita e renova certificados automaticamente. A emissão pode demorar e depende do DNS e da rede. A remoção de um domínio não apaga certificados ou volumes. Não altere manualmente o Caddyfile nem `domains.json`, pois são gerenciados em conjunto pelo MCP. Reinicie o cliente MCP após atualizar o projeto para carregar a ferramenta.

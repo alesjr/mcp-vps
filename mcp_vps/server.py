@@ -150,6 +150,81 @@ try:
                     switched = run(base + ["switch", "--no-overwrite-ignore", "--track", "-c", branch, "--", "origin/" + branch])
                 if switched["exit_code"]: result(switched); sys.exit(0)
                 result(run(base + ["merge", "--ff-only", "--no-overwrite-ignore", remote_ref], 900))
+    elif op == "caddy":
+        import fcntl, re, ssl
+        root = pathlib.Path('/opt/mcp-vps-caddy')
+        action = p['action']
+        domain = p.get('domain', '')
+        upstream = p.get('upstream', '')
+        if action not in ('instalar', 'adicionar', 'remover', 'listar', 'verificar', 'validar'):
+            raise ValueError('Ação Caddy inválida.')
+        if domain and (len(domain) > 253 or not re.fullmatch(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', domain)):
+            raise ValueError('Domínio inválido.')
+        if action in ('adicionar', 'remover', 'verificar') and not domain:
+            raise ValueError('Informe um domínio válido.')
+        if action == 'adicionar':
+            match = re.fullmatch(r'([a-zA-Z0-9][a-zA-Z0-9.-]*):(\d{1,5})', upstream)
+            if not match or not 1 <= int(match.group(2)) <= 65535:
+                raise ValueError('Destino deve ser host:porta.')
+        def docker(*args):
+            return run(['docker', *args], 900)
+        def checked(*args):
+            response = docker(*args)
+            if response['exit_code']: raise ValueError(response['stderr'] or response['stdout'])
+            return response
+        if action == 'instalar':
+            existing = docker('inspect', 'mcp-vps-caddy')
+            if existing['exit_code'] == 0:
+                raise ValueError('Contêiner mcp-vps-caddy já existe. Verifique sua configuração antes de reutilizá-lo.')
+            if root.exists(): raise ValueError('Diretório Caddy já existe. Instalação interrompida para preservar dados.')
+            for port in (80, 443):
+                with socket.socket() as probe:
+                    try: probe.bind(('0.0.0.0', port))
+                    except OSError: raise ValueError('Porta %s já está em uso.' % port)
+            root.mkdir(mode=0o700, parents=True)
+            (root / 'Caddyfile').write_text('http://localhost:2016 {\n    respond "Caddy pronto"\n}\n')
+            checked('run', '-d', '--name', 'mcp-vps-caddy', '--restart', 'unless-stopped', '--network', 'host', '-v', str(root)+':/etc/caddy', '-v', 'mcp-vps-caddy-data:/data', '-v', 'mcp-vps-caddy-config:/config', 'caddy:2')
+            time_check = docker('inspect', '--format', '{{.State.Running}}', 'mcp-vps-caddy')
+            if time_check['exit_code'] or time_check['stdout'].strip() != 'true':
+                raise ValueError('Caddy não iniciou. Verifique docker logs mcp-vps-caddy e preserve seus dados.')
+            result({'message':'Caddy iniciado', 'disk':run(['df','-h','/'])})
+        else:
+            if not (root / 'Caddyfile').is_file(): raise ValueError('Caddy não instalado pelo MCP nesta VPS.')
+            with open(root / '.lock', 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                config = root / 'Caddyfile'
+                old = config.read_text()
+                marker = root / 'domains.json'
+                domains = json.loads(marker.read_text()) if marker.exists() else {}
+                if action == 'listar': result({'domains':domains})
+                elif action == 'validar': result(checked('exec','mcp-vps-caddy','caddy','validate','--config','/etc/caddy/Caddyfile','--adapter','caddyfile'))
+                elif action == 'verificar':
+                    if domain not in domains: raise ValueError('Domínio não cadastrado.')
+                    with socket.create_connection(('127.0.0.1',443),timeout=10) as conn:
+                        with ssl.create_default_context().wrap_socket(conn,server_hostname=domain) as tls:
+                            result({'domain':domain,'certificate':tls.getpeercert(),'tls_version':tls.version()})
+                else:
+                    if action == 'adicionar':
+                        if domain in domains: raise ValueError('Domínio já cadastrado.')
+                        domains[domain] = upstream
+                    else:
+                        if domain not in domains: raise ValueError('Domínio não cadastrado.')
+                        del domains[domain]
+                    new = 'http://localhost:2016 {\n    respond "Caddy pronto"\n}\n' + ''.join('\n%s {\n    reverse_proxy %s\n}\n' % (d, u) for d,u in sorted(domains.items()))
+                    candidate = root / 'Caddyfile.pending'
+                    candidate.write_text(new)
+                    try:
+                        checked('exec','mcp-vps-caddy','caddy','validate','--config','/etc/caddy/Caddyfile.pending','--adapter','caddyfile')
+                        os.replace(candidate,config)
+                        try: checked('exec','mcp-vps-caddy','caddy','reload','--config','/etc/caddy/Caddyfile','--adapter','caddyfile')
+                        except Exception:
+                            config.write_text(old)
+                            docker('exec','mcp-vps-caddy','caddy','reload','--config','/etc/caddy/Caddyfile','--adapter','caddyfile')
+                            raise
+                        marker.write_text(json.dumps(domains, ensure_ascii=False, indent=2))
+                    finally:
+                        if candidate.exists(): candidate.unlink()
+                    result({'domains':domains, 'message':'Configuração aplicada. A emissão do certificado pode levar alguns instantes.'})
     elif op == "peer":
         try:
             with socket.create_connection((p["address"],p["port"]),timeout=5):
@@ -438,6 +513,26 @@ def git(servidor: str, repositorio: str, acao: str = "status", branch: str = "")
         raise ValueError("Ação Git inválida.")
     return _invoke(servidor, {"op": "git", "action": acao, "path": entry["path"],
                              "url": entry["url"], "branch": branch})
+
+
+@mcp.tool()
+def caddy(servidor: str, acao: str, dominio: str = "", destino: str = "") -> dict:
+    """Administra Caddy por VPS. Ações: instalar, adicionar, remover, listar, validar, verificar.
+
+    Destino usa host:porta acessível a partir da VPS. Configure DNS e portas 80/443 para HTTPS.
+    """
+    if acao not in ("instalar", "adicionar", "remover", "listar", "validar", "verificar"):
+        raise ValueError("Ação Caddy inválida.")
+    dominio = dominio.lower().rstrip(".")
+    if dominio and not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", dominio):
+        raise ValueError("Domínio inválido.")
+    if acao in ("adicionar", "remover", "verificar") and not dominio:
+        raise ValueError("Informe um domínio válido.")
+    if acao == "adicionar":
+        match = re.fullmatch(r"([a-zA-Z0-9][a-zA-Z0-9.-]*):(\d{1,5})", destino)
+        if not match or not 1 <= int(match.group(2)) <= 65535:
+            raise ValueError("Destino deve ser host:porta.")
+    return _invoke(servidor, {"op": "caddy", "action": acao, "domain": dominio, "upstream": destino})
 
 
 @mcp.tool()
